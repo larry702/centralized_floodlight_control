@@ -1,0 +1,44 @@
+type: grid
+cards:
+  - type: entities
+    title: Tool Shed Area
+    show_header_toggle: false
+    grid_options:
+      columns: full
+    entities:
+      - entity: switch.toolshed_floodlight_control
+        name: Tool Shed Floodlight
+        icon: mdi:light-flood-down
+      - entity: input_number.toolshed_floodlight_duration
+        name: Configured duration
+        icon: mdi:timer-cog-outline
+      - entity: timer.toolshed_floodlight
+        name: Remaining countdown
+      - type: custom:template-entity-row
+        entity: input_text.toolshed_floodlight_source
+        name: Latest activation source
+        icon: mdi:information-outline
+        state: >-
+          {{ states('input_text.toolshed_floodlight_source') if
+          has_value('input_text.toolshed_floodlight_source') and
+          states('input_text.toolshed_floodlight_source') else '—' }}
+        tap_action:
+          action: none
+        hold_action:
+          action: none
+      - type: custom:template-entity-row
+        entity: input_datetime.toolshed_floodlight_expiry
+        name: Scheduled OFF
+        icon: mdi:clock-end
+        state: >-
+          {% set expiry =
+          as_timestamp(states('input_datetime.toolshed_floodlight_expiry'), 0)
+          %} {{ expiry | timestamp_custom('%d %b %H:%M:%S', true) if expiry >
+          as_timestamp(now()) else '—' }}
+        tap_action:
+          action: none
+        hold_action:
+          action: none
+      - entity: sensor.toolshed_floodlight_controller_status
+        name: Controller health
+        icon: mdi:heart-pulse
