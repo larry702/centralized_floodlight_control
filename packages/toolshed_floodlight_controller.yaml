@@ -1,1 +1,758 @@
+# =============================================================================
+# 💡 PACKAGE: Toolshed Floodlight — Central Controller
+# REVISION: R05 — 08 December 2026 — COMMISSIONING CANDIDATE
+# Filename: /config/packages/toolshed_floodlight_controller.yaml
+# =============================================================================
+#
+# 🧭 PURPOSE
+#   One authoritative deadline prevents competing automations from switching
+#   the toolshed light off while another qualifying request still needs it.
+#   Camera snapshots, notifications and back garden lighting remain independent.
+#
+# 🏗️ ARCHITECTURE
+#   The queued manager owns deadline, source and retry latch changes.
+#   The separate restart-mode worker issues commands and reports results.
+#   The display timer mirrors the deadline; it never owns the desired state.
+#   The logging script isolates file notification errors from lighting logic.
+#
+# 🔗 REQUIRED EXISTING ENTITIES
+#   switch.kasa_tool_shed_flood_light — physical output
+#   binary_sensor.kitchen_door_contact_opening — kitchen door
+#   binary_sensor.driveway_gate03 — both gate transitions
+#   binary_sensor.driveway_person — driveway person
+#   binary_sensor.driveway_vehicle — driveway vehicle
+#   binary_sensor.toolshed_person — toolshed person
+#   sun.sun — nighttime admission
+#   notify.file_3 — audit log
+#
+# 🧰 HELPERS AND DASHBOARD ENTITIES
+#   input_datetime.toolshed_floodlight_expiry — absolute local deadline;
+#     2000-01-01 00:00:00 is the inactive sentinel.
+#   input_text.toolshed_floodlight_source — most recent activation source.
+#   input_number.toolshed_floodlight_duration — 1–60 minutes, step 1;
+#     set to 8 at commissioning; no initial value so changes survive restart.
+#   timer.toolshed_floodlight — secondary countdown, restore enabled.
+#   input_boolean.toolshed_floodlight_retry_exhausted — internal latch;
+#     resets at startup, new request or connectivity transition.
+#   switch.toolshed_floodlight_control — desired state, not physical feedback.
+#   sensor.toolshed_floodlight_controller_status — reported health.
+#
+# 🚦 AUTOMATIC ACTIVATION
+#   Kitchen opening, gate opening/closing, driveway person/vehicle and
+#   toolshed person qualify only while sun.sun is below_horizon.
+#   Explicit transitions exclude startup unknown/unavailable changes.
+#   Animals, toolshed vehicles and manual notification tests are excluded.
+#   Sustained ON does not renew the deadline; a new transition is required.
+#   Sunrise blocks new automatic requests but does not cancel active lighting.
+#
+# ⏱️ DEADLINE AND MANUAL CONTROL
+#   Each accepted ON request takes max(existing deadline, now + duration).
+#   This protects an existing six-minute remainder if duration becomes three.
+#   Manual ON is permitted during daylight; manual OFF clears the deadline.
+#   A later qualifying event may reactivate the light. No permanent override.
+#   Duration changes alone do not alter the active deadline.
+#
+# 🔄 RECOVERY AND RECONCILIATION
+#   Startup and reconnection retain the original deadline, not a fresh period.
+#   An expired deadline requires OFF; an unexpired deadline requires ON.
+#   Unavailable devices cannot be commanded; the deadline continues running.
+#   Every minute the manager checks output and display timer alignment.
+#   Timer drift exceeding two seconds is corrected; early expiry is rearmed.
+#
+# 🔁 COMMAND CONFIRMATION
+#   Initial command plus three retries; 10-second confirmation window and
+#   30-second retry delay. Worker stops if desired direction changes or
+#   device becomes unavailable. Manager alone writes the exhaustion latch.
+#   Worker results carry its last_triggered token to reject obsolete results.
+#   Exhausted retries are not restarted by the periodic check alone.
+#
+# 📝 IOS070 AUDIT REGISTER — DO NOT REASSIGN
+#   IOS070A — initial automatic activation, reported ON confirmed.
+#   IOS070B — automatic deadline renewal accepted.
+#   IOS070C — expiry, reported OFF confirmed.
+#   IOS070D — manual ON request accepted.
+#   IOS070E — manual OFF request accepted.
+#   IOS070F — connectivity lost.
+#   IOS070G — connectivity restored.
+#   IOS070H — Home Assistant startup recovery.
+#   IOS070I — command confirmation timed out.
+#   IOS070J — retries exhausted.
+#   IOS070K — invalid deadline cleared.
+#   IOS070L — unexpected condition; log and persistent notification.
+#
+# 📦 INSTALLATION / COMMISSIONING
+#   Stage J only: back up original files; retire competing toolshed commands;
+#   deploy controller, notification packages, gate automation and dashboard
+#   together. Check HA configuration before restart. Set duration to 8 minutes.
+#   Do not install R01, R02 and R03 together.
+#
+# ↩️ ROLLBACK
+#   Restore the complete original configuration set and remove this package.
+#   Validate configuration, restart and verify original lighting/notifications.
+#
+# 🧪 ACCEPTANCE TESTS
+#   Test all qualifying and excluded triggers, overlapping requests, duration
+#   reduction, manual cancellation, sunrise, restart, unavailable/reconnect,
+#   retry exhaustion, stale worker results, timer drift and notifications.
+#
+# 🔍 TROUBLESHOOTING / LIMITATIONS
+#   Inspect expiry, source, physical state, manager/worker traces and IOS070.
+#   External Kasa commands may be reversed by reconciliation. Reported state
+#   does not prove bulb illumination. HA cannot command an offline device.
+#   Already dispatched OFF cannot be recalled; abrupt power loss may lose
+#   recent helper state. Camera feedback and alternative architecture deferred.
+#   Worker token timing and audit continuity across interruption require live
+#   verification; this revision requires live commissioning.
+#
+# 📚 REVISION HISTORY
+#   R01 — Initial deadline-based controller and dashboard entities.
+#   R02 — Serialized deadline writes, inactive sentinel, retry latch and
+#         periodic output reconciliation.
+#   R03 — Single manager queue, worker result events, timer drift checks,
+#         separated audit responsibilities and expanded documentation.
+# =============================================================================
+#   R04 — Expanded audit messages, persistent pending confirmation context,
+#         IOS070L defensive diagnostics; no new control mechanism.
+#   Audit context is not an authority for lighting. New requests supersede it.
+#   Warning signature suppresses consecutive identical audit entries.
+#   R04a — Inline engineering documentation only; executable YAML unchanged.
+#          Clarifies ownership, request handling, recovery and audit boundaries.
+#   R05 — DEF01: format both recovery deadline branches.
+#         IMP01/02: retain 100 manager traces and 50 per script.
+#         IMP03: distinguish matching feedback from dispatched floodlight commands.
+#         Audit wording describes the current confirmation path, not bulb illumination.
+# 🛡️ Internal retry latch; only the manager changes this at runtime.
+input_boolean:
+  toolshed_floodlight_retry_exhausted:
+    name: Toolshed Floodlight Retry Exhausted
+    initial: false
+# 🕒 Authoritative deadline: the inactive sentinel means no lighting request is active.
+input_datetime:
+  toolshed_floodlight_expiry:
+    name: Toolshed Floodlight Expiry
+    has_date: true
+    has_time: true
+    icon: mdi:clock-end
+# 📝 Restored text helpers retain source and diagnostic context across ordinary restarts.
+input_text:
+  toolshed_floodlight_source:
+    name: Toolshed Floodlight Source
+    max: 100
+  # Pending audit JSON records the request, required state and original deadline. Never controls the output.
+  toolshed_floodlight_audit_context:
+    name: Toolshed Floodlight Audit Context
+    max: 255
+  # Last warning signature suppresses consecutive identical IOS070L log entries; it is not a fault latch.
+  toolshed_floodlight_audit_last_warning:
+    name: Toolshed Floodlight Last Audit Warning
+    max: 255
+# ⚙️ Duration applies to subsequent requests only; no initial value overwrites the restored setting.
+input_number:
+  toolshed_floodlight_duration:
+    name: Toolshed Floodlight Duration
+    min: 1
+    max: 60
+    step: 1
+    unit_of_measurement: min
+    mode: box
+    icon: mdi:timer-cog-outline
+# ⏱️ Display timer is secondary; the absolute deadline always wins.
+timer:
+  toolshed_floodlight:
+    name: Toolshed Floodlight Countdown
+    duration: 00:08:00
+    restore: true
+    icon: mdi:timer-outline
+# 🖥️ Dashboard interface: preserve unique IDs and publish requests to the manager.
+template:
+  - switch:
+      - name: Toolshed Floodlight Control
+        unique_id: 4e6599ae-51bc-45b1-9a63-43fd54cdb825
+        # Desired state is derived from the deadline, not from Kasa feedback.
+        state: '{{ as_timestamp(states(''input_datetime.toolshed_floodlight_expiry''), 0) > as_timestamp(now())
+          }}'
+        turn_on:
+          - event: toolshed_floodlight_request
+            event_data:
+              request: manual_on
+        turn_off:
+          - event: toolshed_floodlight_request
+            event_data:
+              request: manual_off
+  # Health reflects reported availability, worker activity and agreement with the desired state.
+  - sensor:
+      - name: Toolshed Floodlight Controller Status
+        unique_id: 1a9cde15-04dd-4771-80d2-f27ec659b52e
+        state: |-
+          {% set physical = states('switch.kasa_tool_shed_flood_light') %} {% set desired = as_timestamp(states('input_datetime.toolshed_floodlight_expiry'), 0) > as_timestamp(now()) %} {% if physical not in ['on', 'off'] %}Unavailable {% elif is_state('script.toolshed_floodlight_worker', 'on') %}Recovering {% elif (physical == 'on') != desired %}Command failed {% elif desired %}Active {% else %}Standby{% endif %}
+# 🔧 Scripts: isolate logging, display synchronization, output commands and audit confirmation.
+script:
+  # Queue file messages separately so a notification failure does not interrupt lighting control.
+  toolshed_floodlight_log:
+    alias: Toolshed floodlight audit log
+    # 🔍 Retain diagnostic history beyond the default five runs.
+    trace:
+      stored_traces: 50
+    mode: queued
+    max: 50
+    sequence:
+      - action: notify.send_message
+        continue_on_error: true
+        target:
+          entity_id: notify.file_3
+        data:
+          message: '{{ now().strftime(''%d %b: %H:%M:%S'') }} - {{ code }}: {{ detail }}'
+  # Recalculate remaining seconds from the deadline; round up to avoid premature display expiry.
+  toolshed_floodlight_sync_timer:
+    alias: Toolshed floodlight sync display timer
+    # 🔍 Retain diagnostic history beyond the default five runs.
+    trace:
+      stored_traces: 50
+    mode: restart
+    sequence:
+      - variables:
+          remaining: |-
+            {{ (as_timestamp(states('input_datetime.toolshed_floodlight_expiry'), 0) - as_timestamp(now())) | round(0, 'ceil') | int }}
+      # Positive remainder starts or resynchronizes the timer; otherwise cancel it.
+      - choose:
+          - conditions: '{{ remaining > 0 }}'
+            sequence:
+              - action: timer.start
+                target:
+                  entity_id: timer.toolshed_floodlight
+                data:
+                  duration: '{{ remaining }}'
+        default:
+          - action: timer.cancel
+            target:
+              entity_id: timer.toolshed_floodlight
+  # ⚙️ Output worker: restart mode lets a newer request supersede an older command episode.
+  toolshed_floodlight_worker:
+    alias: Toolshed floodlight output worker
+    # 🔍 Retain diagnostic history beyond the default five runs.
+    trace:
+      stored_traces: 50
+    mode: restart
+    sequence:
+      # Capture the worker token so the manager can reject obsolete results.
+      - variables:
+          episode: '{{ state_attr(''script.toolshed_floodlight_worker'',''last_triggered'') | string }}'
+          # Audit-only flag persists across attempts in this worker episode.
+          command_issued: false
+      # Four attempts total: initial command plus three retries.
+      - repeat:
+          count: 4
+          sequence:
+            # Check availability and current desired direction before attempting a command.
+            - condition: template
+              value_template: |-
+                {{ states('switch.kasa_tool_shed_flood_light') in ['on','off'] and ('on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off') == desired }}
+            # If feedback already matches, report confirmation without sending a redundant command.
+            - if:
+                - condition: template
+                  value_template: '{{ is_state(''switch.kasa_tool_shed_flood_light'', desired) }}'
+              then:
+                - event: toolshed_floodlight_result
+                  event_data:
+                    status: confirmed
+                    episode: '{{ episode }}'
+                    desired: '{{ desired }}'
+                    reason: '{{ reason }}'
+                    confirmation_path: '{{ ''command_issued'' if command_issued else ''already_matching'' }}'
+                - stop: Already confirmed
+            # Dispatch only the required direction; a service error is handled through feedback confirmation.
+            - variables:
+                command_issued: true
+            - action: '{{ ''switch.turn_on'' if desired == ''on'' else ''switch.turn_off'' }}'
+              target:
+                entity_id: switch.kasa_tool_shed_flood_light
+              continue_on_error: true
+            # Allow ten seconds for reported state to match; a timeout does not itself abort retries.
+            - wait_template: '{{ is_state(''switch.kasa_tool_shed_flood_light'', desired) }}'
+              timeout: 00:00:10
+              continue_on_timeout: true
+            # Recheck availability and direction after waiting; the deadline may have changed.
+            - condition: template
+              value_template: |-
+                {{ states('switch.kasa_tool_shed_flood_light') in ['on','off'] and ('on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off') == desired }}
+            # Report confirmation and exit the worker when the wait succeeds.
+            - if:
+                - condition: template
+                  value_template: '{{ wait.completed }}'
+              then:
+                - event: toolshed_floodlight_result
+                  event_data:
+                    status: confirmed
+                    episode: '{{ episode }}'
+                    desired: '{{ desired }}'
+                    reason: '{{ reason }}'
+                    confirmation_path: command_issued
+                - stop: Confirmed
+            # IOS070I context: report the attempt number to the manager, which owns audit decisions.
+            - event: toolshed_floodlight_result
+              event_data:
+                status: failed
+                episode: '{{ episode }}'
+                desired: '{{ desired }}'
+                reason: '{{ reason }}'
+                attempt: '{{ repeat.index }}'
+            # Wait thirty seconds between attempts, but not after the fourth attempt.
+            - if:
+                - condition: template
+                  value_template: '{{ repeat.index < 4 }}'
+              then:
+                - delay: 00:00:30
+      # Report exhaustion to the manager; the worker never writes the retry latch.
+      - event: toolshed_floodlight_result
+        event_data:
+          status: exhausted
+          episode: '{{ episode }}'
+          desired: '{{ desired }}'
+          reason: '{{ reason }}'
+  # 🛡️ IOS070L: diagnostic-only handler for unexpected request/result data.
+  toolshed_floodlight_unexpected:
+    alias: Toolshed floodlight unexpected condition
+    # 🔍 Retain diagnostic history beyond the default five runs.
+    trace:
+      stored_traces: 50
+    mode: queued
+    max: 50
+    sequence:
+      # Use a bounded reason signature and a human-readable detection timestamp.
+      - variables:
+          signature: '{{ reason | string | truncate(250, true, '''') }}'
+          detected: '{{ now().strftime(''%d %b %Y %H:%M:%S'') }}'
+      # Log only when the reason differs from the stored signature.
+      - if:
+          - condition: template
+            value_template: '{{ states(''input_text.toolshed_floodlight_audit_last_warning'') != signature }}'
+        then:
+          - action: script.turn_on
+            target:
+              entity_id: script.toolshed_floodlight_log
+            data:
+              variables:
+                code: IOS070L
+                detail: |-
+                  {{ reason }} — expiry: {{ states('input_datetime.toolshed_floodlight_expiry') }} — physical: {{ states('switch.kasa_tool_shed_flood_light') }} — timer: {{ states('timer.toolshed_floodlight') }} — health: {{ states('sensor.toolshed_floodlight_controller_status') }} — context: {{ states('input_text.toolshed_floodlight_audit_context') }}
+          # Remember the last reason after submitting the audit entry.
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.toolshed_floodlight_audit_last_warning
+            data:
+              value: '{{ signature }}'
+      # Always create/update one fixed-ID notification; no automatic dismissal or corrective command.
+      - action: persistent_notification.create
+        data:
+          notification_id: toolshed_floodlight_unexpected_condition
+          title: Toolshed Floodlight — Unexpected Condition
+          message: Unexpected controller condition detected at {{ detected }}. Review IOS070L in the automation
+            log.
+        continue_on_error: true
+  # 📝 Confirm pending audit context only when live switch feedback agrees with the required state.
+  toolshed_floodlight_confirm_audit:
+    alias: Toolshed floodlight confirm pending audit
+    # 🔍 Retain diagnostic history beyond the default five runs.
+    trace:
+      stored_traces: 50
+    mode: single
+    sequence:
+      # Read restored JSON context and capture the confirmation time.
+      - variables:
+          pending: '{{ states(''input_text.toolshed_floodlight_audit_context'') | from_json({}) }}'
+          confirmed_at: '{{ as_timestamp(now()) }}'
+      # Reject absent, unsupported or mismatched pending records.
+      - condition: template
+        value_template: |-
+          {{ pending is mapping and pending.get('code') in ['IOS070A','IOS070C','IOS070D','IOS070E','IOS070G','IOS070H'] and pending.get('state') == required and is_state('switch.kasa_tool_shed_flood_light', required) }}
+      # Submit the appropriate IOS070 confirmation; reported state does not prove bulb illumination.
+      - action: script.turn_on
+        target:
+          entity_id: script.toolshed_floodlight_log
+        data:
+          variables:
+            code: '{{ pending.code }}'
+            detail: |-
+              {{ pending.get('source','Controller') }} — Required {{ required | upper }} state reported confirmed at {{ (confirmed_at | timestamp_custom('%d %b %H:%M:%S', true)) }} — {% if pending.code == 'IOS070C' %}Scheduled OFF: {{ (pending.deadline | timestamp_custom('%d %b %H:%M:%S', true)) }} — Confirmation delay: {{ [0, (confirmed_at - pending.deadline)|int]|max }}s{% else %}Request/recovery: {{ (pending.at | timestamp_custom('%d %b %H:%M:%S', true)) }}{% if pending.get('deadline',0) > 0 %} — Deadline: {{ (pending.deadline | timestamp_custom('%d %b %H:%M:%S', true)) }}{% endif %}{% if pending.get('duration',0) > 0 %} — Assigned duration: {{ '%02d:00' | format(pending.duration) }}{% endif %}{% endif %} — {% if confirmation_path | default('unknown') == 'command_issued' %}Floodlight {{ required | upper }} command issued in this worker episode{% elif confirmation_path | default('unknown') == 'already_matching' %}Required {{ required | upper }} state already reported — No floodlight command issued by this confirmation path{% else %}Floodlight command history not established{% endif %}. Reported state only; physical transition not inferred.
+      # Clear consumed audit context to prevent repeated confirmation on periodic checks.
+      - action: input_text.set_value
+        target:
+          entity_id: input_text.toolshed_floodlight_audit_context
+        data:
+          value: '{}'
+# 🚦 Serialized manager: one queue owns deadline changes and reconciliation decisions.
+automation:
+  - id: toolshed_floodlight_automatic_requests
+    alias: Toolshed floodlight serialized manager
+    # 🔍 Minute reconciliation consumes traces rapidly; retain 100 runs.
+    trace:
+      stored_traces: 100
+    mode: queued
+    max: 50
+    # Automatic inputs require explicit state transitions; startup restoration is not an activation.
+    triggers:
+      # Kitchen door opening only.
+      - trigger: state
+        entity_id: binary_sensor.kitchen_door_contact_opening
+        from: 'off'
+        to: 'on'
+        id: auto:Kitchen door
+      # Gate opening and closing both qualify.
+      - trigger: state
+        entity_id: binary_sensor.driveway_gate03
+        from: 'off'
+        to: 'on'
+        id: auto:Driveway gate opened
+      - trigger: state
+        entity_id: binary_sensor.driveway_gate03
+        from: 'on'
+        to: 'off'
+        id: auto:Driveway gate closed
+      # Driveway person detection: independent of Margo Working.
+      - trigger: state
+        entity_id: binary_sensor.driveway_person
+        from: 'off'
+        to: 'on'
+        id: auto:Driveway person
+      # Driveway vehicle detection is an approved qualifying event.
+      - trigger: state
+        entity_id: binary_sensor.driveway_vehicle
+        from: 'off'
+        to: 'on'
+        id: auto:Driveway vehicle
+      # Toolshed person detection is immediate; animals and vehicles are not included.
+      - trigger: state
+        entity_id: binary_sensor.toolshed_person
+        from: 'off'
+        to: 'on'
+        id: auto:Toolshed person
+      # Startup reconciles restored state without granting a new duration.
+      - trigger: homeassistant
+        event: start
+        id: startup
+      # Timer completion prompts deadline reconciliation; the timer itself is not authoritative.
+      - trigger: event
+        event_type: timer.finished
+        event_data:
+          entity_id: timer.toolshed_floodlight
+        id: expiry
+      # Detect loss of usable switch feedback, including unknown and unavailable.
+      - trigger: state
+        entity_id: switch.kasa_tool_shed_flood_light
+        from:
+          - 'on'
+          - 'off'
+        to: unavailable
+        id: lost
+      - trigger: state
+        entity_id: switch.kasa_tool_shed_flood_light
+        from:
+          - 'on'
+          - 'off'
+        to: unknown
+        id: lost
+      # Recovery requires a return to a usable ON or OFF state.
+      - trigger: state
+        entity_id: switch.kasa_tool_shed_flood_light
+        from:
+          - unavailable
+          - unknown
+        to:
+          - 'on'
+          - 'off'
+        id: recovered
+      # Periodic reconciliation checks drift and output; it must not grant a new retry budget.
+      - trigger: time_pattern
+        minutes: /1
+        id: periodic
+      # Dashboard requests and worker outcomes enter the same serialized queue.
+      - trigger: event
+        event_type: toolshed_floodlight_request
+        id: manual
+      - trigger: event
+        event_type: toolshed_floodlight_result
+        id: result
+    # Only automatic requests require darkness; manual and recovery events remain admitted.
+    conditions:
+      - condition: template
+        value_template: '{{ not trigger.id.startswith(''auto:'') or is_state(''sun.sun'',''below_horizon'') }}'
+    # 📋 Capture request type, original deadline and audit context before modifying helpers.
+    actions:
+      - variables:
+          request: |-
+            {{ trigger.event.data.get('request','invalid_manual') if trigger.id == 'manual' else 'automatic' if trigger.id.startswith('auto:') else trigger.id }}
+          old_deadline: '{{ as_timestamp(states(''input_datetime.toolshed_floodlight_expiry''),0) }}'
+          now_ts: '{{ as_timestamp(now()) }}'
+          inactive: '{{ as_timestamp(''2000-01-01 00:00:00'') }}'
+          source: '{{ trigger.id[5:] if trigger.id.startswith(''auto:'') else ''Dashboard'' }}'
+          pending: '{{ states(''input_text.toolshed_floodlight_audit_context'') | from_json({}) }}'
+          duration: '{{ states(''input_number.toolshed_floodlight_duration'') | int(8) }}'
+      # IOS070L: reject unrecognized request types without changing lighting state.
+      - if:
+          - condition: template
+            value_template: |-
+              {{ request not in ['automatic','manual_on','manual_off','startup','lost','recovered','expiry','periodic','result'] }}
+        then:
+          - action: script.toolshed_floodlight_unexpected
+            data:
+              reason: 'Unrecognised manager request: {{ request }}'
+          - stop: Unexpected request
+      # Process worker results separately from new activation requests.
+      - if:
+          - condition: template
+            value_template: '{{ request == ''result'' }}'
+        then:
+          # Malformed result data is unexpected; stale but valid results are handled separately.
+          - if:
+              - condition: template
+                value_template: |-
+                  {{ trigger.event.data.get('status') not in ['confirmed','failed','exhausted'] or trigger.event.data.get('desired') not in ['on','off'] or not trigger.event.data.get('episode') }}
+            then:
+              - action: script.toolshed_floodlight_unexpected
+                data:
+                  reason: Malformed worker result
+              - stop: Unexpected result
+          # Reject results from superseded worker episodes or obsolete desired directions.
+          - condition: template
+            value_template: |-
+              {{ trigger.event.data.episode == (state_attr('script.toolshed_floodlight_worker','last_triggered') | string) and trigger.event.data.desired == ('on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off') }}
+          # Classify valid worker outcomes; only the manager changes the exhaustion latch.
+          - choose:
+              # IOS070J: latch exhaustion if feedback still disagrees.
+              - conditions: |-
+                  {{ trigger.event.data.status == 'exhausted' and not is_state('switch.kasa_tool_shed_flood_light',trigger.event.data.desired) }}
+                sequence:
+                  - action: input_boolean.turn_on
+                    target:
+                      entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+                  - action: script.turn_on
+                    target:
+                      entity_id: script.toolshed_floodlight_log
+                    data:
+                      variables:
+                        code: IOS070J
+                        detail: |-
+                          Required {{ trigger.event.data.desired | upper }} state unconfirmed after four attempts; await new request or recovery.
+              # IOS070I: record an unsuccessful confirmation attempt.
+              - conditions: '{{ trigger.event.data.status == ''failed'' }}'
+                sequence:
+                  - action: script.turn_on
+                    target:
+                      entity_id: script.toolshed_floodlight_log
+                    data:
+                      variables:
+                        code: IOS070I
+                        detail: |-
+                          Attempt {{ trigger.event.data.get('attempt','?') }} of 4 — required {{ trigger.event.data.desired | upper }} state unconfirmed.
+              # Successful feedback clears the latch and consumes matching pending audit context.
+              - conditions: |-
+                  {{ trigger.event.data.status == 'confirmed' and is_state('switch.kasa_tool_shed_flood_light',trigger.event.data.desired) }}
+                sequence:
+                  - action: input_boolean.turn_off
+                    target:
+                      entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+                  - action: script.toolshed_floodlight_confirm_audit
+                    data:
+                      required: '{{ trigger.event.data.desired }}'
+                      confirmation_path: '{{ trigger.event.data.get(''confirmation_path'', ''unknown'') }}'
+            # A valid result may cease to match live state while queued; this is not IOS070L.
+            default:
+              - stop: Recognised result no longer matches live state
+          - stop: Worker result processed
+      # 💡 Activation/cancellation: stop the previous worker and grant a fresh retry budget.
+      - if:
+          - condition: template
+            value_template: '{{ request in [''automatic'',''manual_on'',''manual_off''] }}'
+        then:
+          - action: script.turn_off
+            target:
+              entity_id: script.toolshed_floodlight_worker
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+          # Manual OFF writes the inactive sentinel. ON uses max(old deadline, now + duration), never shortening an active period.
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.toolshed_floodlight_expiry
+            data:
+              timestamp: |-
+                {{ inactive | int if request == 'manual_off' else ([old_deadline, now_ts + (states('input_number.toolshed_floodlight_duration') | int(8))*60] | max | round(0,'ceil') | int) }}
+          # Keep the most recent activation source when manually cancelling.
+          - if:
+              - condition: template
+                value_template: '{{ request != ''manual_off'' }}'
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.toolshed_floodlight_source
+                data:
+                  value: '{{ source }}'
+          # Read back the stored deadline and classify initial, extended or protected requests.
+          - variables:
+              new_deadline: '{{ as_timestamp(states(''input_datetime.toolshed_floodlight_expiry''),0) }}'
+              renewal: |-
+                {{ 'Initial activation' if old_deadline <= now_ts else 'Deadline extended' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > old_deadline else 'Existing deadline protected' }}
+          # Synchronize display timer before recording acceptance.
+          - action: script.toolshed_floodlight_sync_timer
+          # IOS070A/B/D/E: record acceptance separately from physical feedback confirmation.
+          - action: script.turn_on
+            target:
+              entity_id: script.toolshed_floodlight_log
+            data:
+              variables:
+                code: |-
+                  {{ 'IOS070D' if request == 'manual_on' else 'IOS070E' if request == 'manual_off' else 'IOS070A' if old_deadline <= now_ts else 'IOS070B' }}
+                detail: |-
+                  {{ source }} — {% if request == 'manual_off' %}Manual OFF requested — {% if old_deadline > now_ts %}Previous deadline: {{ (old_deadline | timestamp_custom('%d %b %H:%M:%S', true)) }} — Cancelled remaining: {{ (old_deadline-now_ts)|int }}s{% else %}No active countdown{% endif %}{% else %}{{ renewal }} — Assigned duration: {{ '%02d:00'|format(duration) }} — {% if old_deadline > now_ts %}Previous deadline: {{ (old_deadline | timestamp_custom('%d %b %H:%M:%S', true)) }} — {% endif %}Deadline: {{ (new_deadline | timestamp_custom('%d %b %H:%M:%S', true)) }}{% endif %} — Accepted: {{ (now_ts | timestamp_custom('%d %b %H:%M:%S', true)) }}
+          # Replace pending audit context with the latest request; renewal has no separate confirmation code.
+          - action: input_text.set_value
+            target:
+              entity_id: input_text.toolshed_floodlight_audit_context
+            data:
+              value: |-
+                {{ {'code': 'IOS070E' if request == 'manual_off' else 'IOS070D' if request == 'manual_on' else 'IOS070A' if old_deadline <= now_ts else '', 'state':'off' if request == 'manual_off' else 'on','source':source,'at':now_ts|int,'deadline':0 if request == 'manual_off' else new_deadline|int,'duration':0 if request == 'manual_off' else duration} | to_json }}
+          # Start the output worker asynchronously so the manager can accept subsequent events.
+          - action: script.turn_on
+            target:
+              entity_id: script.toolshed_floodlight_worker
+            data:
+              variables:
+                reason: '{{ ''automatic_initial'' if request == ''automatic'' and old_deadline <= now_ts else request
+                  }}'
+                desired: |-
+                  {{ 'on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off' }}
+          - stop: Request processed
+      # 🔄 Startup/connectivity events retain the existing deadline and reset the retry budget.
+      - if:
+          - condition: template
+            value_template: '{{ request in [''startup'',''lost'',''recovered''] }}'
+        then:
+          - action: script.turn_off
+            target:
+              entity_id: script.toolshed_floodlight_worker
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+          # IOS070F/G/H: distinguish active, expired, invalid and idle deadline conditions.
+          - action: script.turn_on
+            target:
+              entity_id: script.toolshed_floodlight_log
+            data:
+              variables:
+                code: '{{ {''startup'':''IOS070H'',''lost'':''IOS070F'',''recovered'':''IOS070G''}[request] }}'
+                detail: |-
+                  {{ {'startup':'Controller startup','lost':'Kasa connectivity lost','recovered':'Kasa connectivity restored'}[request] }} — {% if old_deadline > now_ts %}Active countdown retained — Original deadline: {{ (old_deadline | timestamp_custom('%d %b %H:%M:%S', true)) }} — Remaining: {{ '%02d:%02d'|format(((old_deadline-now_ts)|int)//60, ((old_deadline-now_ts)|int)%60) }} — Required state: ON{% elif (old_deadline != inactive and old_deadline > 0) or pending.get('code') == 'IOS070C' %}Previous countdown expired — Original deadline: {{ (pending.get('deadline',old_deadline) if pending.get('code') == 'IOS070C' else old_deadline) | timestamp_custom('%d %b %H:%M:%S', true) }} — Required state: OFF{% elif old_deadline == 0 %}Invalid deadline — Required state: OFF{% else %}No active countdown — Required state: OFF{% endif %}
+          # Create recovery confirmation context only when no higher-priority request/expiry confirmation is pending.
+          - if:
+              - condition: template
+                value_template: |-
+                  {{ request in ['startup','recovered'] and old_deadline != 0 and (old_deadline == inactive or old_deadline > now_ts) and pending.get('code') not in ['IOS070A','IOS070C','IOS070D','IOS070E'] }}
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.toolshed_floodlight_audit_context
+                data:
+                  value: |-
+                    {{ {'code':'IOS070G' if request == 'recovered' else 'IOS070H','state':'on' if old_deadline > now_ts else 'off','source':'Controller','at':now_ts|int,'deadline':old_deadline|int if old_deadline > now_ts else 0}|to_json }}
+      # Expiry includes invalid timestamp zero; the inactive sentinel is not an expired countdown.
+      - variables:
+          expired: '{{ old_deadline != inactive and old_deadline <= now_ts }}'
+      - if:
+          - condition: template
+            value_template: '{{ expired }}'
+        then:
+          # Preserve a valid expired deadline in audit context before clearing the control deadline.
+          - if:
+              - condition: template
+                value_template: '{{ old_deadline != 0 }}'
+            then:
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.toolshed_floodlight_audit_context
+                data:
+                  value: |-
+                    {{ {'code':'IOS070C','state':'off','source':'Expiry','at':now_ts|int,'deadline':old_deadline|int}|to_json }}
+              # IOS070C: record pending OFF if feedback is not already OFF, including unavailable devices.
+              - if:
+                  - condition: template
+                    value_template: '{{ states(''switch.kasa_tool_shed_flood_light'') != ''off'' }}'
+                then:
+                  - action: script.turn_on
+                    target:
+                      entity_id: script.toolshed_floodlight_log
+                    data:
+                      variables:
+                        code: IOS070C
+                        detail: |-
+                          Scheduled OFF: {{ (old_deadline | timestamp_custom('%d %b %H:%M:%S', true)) }} — OFF confirmation pending; reported state: {{ states('switch.kasa_tool_shed_flood_light') }}.
+          # Stop obsolete output work and clear the deadline even when Kasa is offline.
+          - action: script.turn_off
+            target:
+              entity_id: script.toolshed_floodlight_worker
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+          - action: input_datetime.set_datetime
+            target:
+              entity_id: input_datetime.toolshed_floodlight_expiry
+            data:
+              timestamp: '{{ inactive | int }}'
+          # IOS070K: invalid timestamp is cleared and pending audit context discarded.
+          - if:
+              - condition: template
+                value_template: '{{ old_deadline == 0 }}'
+            then:
+              - action: script.turn_on
+                target:
+                  entity_id: script.toolshed_floodlight_log
+                data:
+                  variables:
+                    code: IOS070K
+                    detail: Invalid deadline; desired OFF.
+              - action: input_text.set_value
+                target:
+                  entity_id: input_text.toolshed_floodlight_audit_context
+                data:
+                  value: '{}'
+      # Recompute required direction from the current authoritative deadline.
+      - variables:
+          desired: |-
+            {{ 'on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off' }}
+          timer_end: '{{ as_timestamp(state_attr(''timer.toolshed_floodlight'',''finishes_at''),0) }}'
+      # Correct display drift above two seconds, inactive mismatch, or non-periodic reconciliation.
+      - if:
+          - condition: template
+            value_template: |-
+              {{ request != 'periodic' or expired or (desired == 'on' and (not is_state('timer.toolshed_floodlight','active') or (timer_end-old_deadline)|abs > 2)) or (desired == 'off' and not is_state('timer.toolshed_floodlight','idle')) }}
+        then:
+          - action: script.toolshed_floodlight_sync_timer
+      # Do not command an unavailable device; retained audit context can be confirmed later.
+      - condition: template
+        value_template: '{{ states(''switch.kasa_tool_shed_flood_light'') in [''on'',''off''] }}'
+      # If feedback already matches, confirm pending audit without a redundant switch command.
+      - if:
+          - condition: template
+            value_template: '{{ is_state(''switch.kasa_tool_shed_flood_light'',desired) }}'
+        then:
+          - action: input_boolean.turn_off
+            target:
+              entity_id: input_boolean.toolshed_floodlight_retry_exhausted
+          - action: script.toolshed_floodlight_confirm_audit
+            data:
+              required: '{{ desired }}'
+              confirmation_path: already_matching
+          - stop: Output already matches
+      # Do not start another worker while one is running or retries are exhausted.
+      - condition: template
+        value_template: |-
+          {{ is_state('input_boolean.toolshed_floodlight_retry_exhausted','off') and not is_state('script.toolshed_floodlight_worker','on') }}
+      # Dispatch reconciliation asynchronously using the current desired direction.
+      - action: script.turn_on
+        target:
+          entity_id: script.toolshed_floodlight_worker
+        data:
+          variables:
+            reason: '{{ ''expiry'' if expired and old_deadline != 0 else request }}'
+            desired: |-
+              {{ 'on' if as_timestamp(states('input_datetime.toolshed_floodlight_expiry'),0) > as_timestamp(now()) else 'off' }}
 
