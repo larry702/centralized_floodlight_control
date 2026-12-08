@@ -95,6 +95,3 @@ The engineering record provides detailed requirements, architecture, design deci
 
 - `Toolshed_Floodlight_Controller_Engineering_Record_v01.md`
 - `Toolshed_Floodlight_Controller_Illustrated_Technical_Manual_P01.docx` (planned)
-
-**Documentation baseline:** 8 December 2026. Full operational acceptance remains pending.
-
