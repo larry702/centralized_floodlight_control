@@ -97,7 +97,7 @@ The controller is built with YAML automations, scripts, helpers and Jinja templa
 
 ## Documentation
 
-The [engineering record](Toolshed_Floodlight_Controller_Engineering_Record_v01.md) covers requirements, design decisions, audit messages, test evidence, known limitations and recovery procedures.
+The [engineering record](documentation/Toolshed_Floodlight_Controller_Engineering_Record_v01.md) covers requirements, design decisions, audit messages, test evidence, known limitations and recovery procedures.
 
 ## Feedback
 
