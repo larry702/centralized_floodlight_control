@@ -171,7 +171,7 @@ IOS070L follows the approved detect, record and notify pattern. A detailed file 
 | `/config/packages/toolshed_floodlight_controller.yaml` | Central controller, currently R05 |
 | `/config/packages/toolshed_motion.yaml` | R05 camera notification package; independent lighting removed |
 | `/config/packages/driveway_motion.yaml` | R16 camera notification package; independent lighting removed |
-| `/config/packages/margo_working_driveway_floodlight_yaml.disabled` | Retired competing lighting package |
+| `/config/packages/redacted_working_driveway_floodlight_yaml.disabled` | Retired competing lighting package |
 | `/config/automations.yaml` | Gate automation R02, ID `1764348976612`; back garden light only |
 | `/config/dashboard/view_garden.yaml` | R03 dashboard, duration helper exposed |
 
