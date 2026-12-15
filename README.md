@@ -1,16 +1,16 @@
-# Centralize Floodlight Control
+# Centralized Floodlight Control
 
-### Home Assistant — Centralized Toolshed Floodlight Management
+One Home Assistant controller for my toolshed floodlights, so automations don't fight each other or switch the lights off too early.
 
-This project consolidates multiple independent floodlight activation requests into a single controller within Home Assistant. Overlapping requests are coordinated through a shared countdown, preventing premature switch-off and providing consistent recovery and audit reporting.
+![Toolshed floodlight dashboard](dashboard/toolshed_floodlight_section.png)
 
-## 1. Project background
+## The problem
 
-Independent lighting automations can conflict when they control the same floodlight. One automation may switch it off while another still requires illumination.
+Several automations can control the same floodlight. One may switch it off while another still needs the light.
 
-This project eliminates that conflict by establishing a single controller responsible for floodlight switching decisions.
+This project sends every request through a single controller. Overlapping requests share one countdown, so the light stays on until the last one has finished.
 
-## 2. System architecture
+## How it works
 
 ```mermaid
 flowchart TD
@@ -25,7 +25,7 @@ flowchart TD
     G --> H[Command and verification]
     H --> I[Tapo P110M floodlight]
     I -. Reported state .-> F
-    F --> J[Health monitoring and IOS070 audit]
+    F --> J[Health monitoring and audit logging]
     classDef controller fill:#dbeafe,stroke:#2563eb,color:#172554
     classDef equipment fill:#fef3c7,stroke:#d97706,color:#451a03
     classDef monitor fill:#dcfce7,stroke:#16a34a,color:#14532d
@@ -34,13 +34,13 @@ flowchart TD
     class J monitor
 ```
 
-*Figure 1 — Centralized floodlight control architecture.*
+*Figure 1: Centralized floodlight control architecture.*
 
-Qualifying automatic requests pass through nighttime qualification. Manual dashboard control is available during both daylight and darkness. Individual requesting automations no longer independently switch the toolshed floodlight.
+Automatic requests are accepted only at night. Manual control from the dashboard works at any time.
 
-## 3. Shared countdown management
+## Shared countdown
 
-Each accepted activation request grants a configurable lighting period, normally eight minutes. A new request can extend the existing deadline but cannot shorten it. Changing the configured duration alone does not affect an active countdown.
+Each accepted request grants a set lighting period, normally eight minutes. A new request can extend the current deadline but never shorten it. Changing the duration setting does not affect a countdown that is already running.
 
 ```mermaid
 sequenceDiagram
@@ -58,27 +58,33 @@ sequenceDiagram
     Note over K,F: 12 minutes of continuous illumination
 ```
 
-*Figure 2 — Illustrative overlapping activation requests.*
+*Figure 2: Example of overlapping requests.*
 
-The second request extends the deadline by four minutes, rather than adding another eight minutes to the original deadline. Manual OFF can intentionally cancel the countdown.
+The second request moves the deadline to eight minutes from that moment. It does not add eight minutes to the original deadline. Manual OFF cancels the countdown.
 
-## 4. Principal features
+## Features
 
 | Feature | Purpose |
 |---|---|
 | Centralized control | Eliminates conflicting switching decisions |
 | Shared countdown | Coordinates overlapping requests |
-| Deadline protection | Prevents premature switch-off |
-| Nighttime qualification | Prevents new automatic requests during daylight; active countdowns may finish after sunrise |
-| Configurable duration | Adjusts the period granted by subsequent requests |
+| Deadline protection | Prevents early switch-off |
+| Nighttime qualification | Blocks new automatic requests during daylight; active countdowns may finish after sunrise |
+| Configurable duration | Adjusts the period granted by later requests |
 | Manual override | Provides dashboard ON and OFF control |
 | Restart recovery | Preserves valid lighting deadlines |
-| Connectivity recovery | Reconciles the required state when equipment reconnects |
+| Connectivity recovery | Restores the required state when equipment reconnects |
 | Audit logging | Records activation, expiry, recovery and unexpected conditions |
 
-## 5. Project status
+## What you need
 
-The controller uses Home Assistant YAML automations, scripts, helpers and Jinja templates.
+- Home Assistant
+- A floodlight that Home Assistant can switch (I use a Tapo P110M)
+- One or more triggers, such as door, gate, person or vehicle detection
+
+The controller is built with YAML automations, scripts, helpers and Jinja templates. Entity names match my setup, so change them to yours before use.
+
+## Project status
 
 | Item | Status |
 |---|---|
@@ -89,9 +95,10 @@ The controller uses Home Assistant YAML automations, scripts, helpers and Jinja 
 | Engineering record | v01 |
 | Illustrated technical manual | Planned |
 
-## 6. Technical documentation
+## Documentation
 
-The engineering record provides detailed requirements, architecture, design decisions, implementation logic, audit messages, commissioning evidence, known limitations and recovery procedures.
+The [engineering record](Toolshed_Floodlight_Controller_Engineering_Record_v01.md) covers requirements, design decisions, audit messages, test evidence, known limitations and recovery procedures.
 
-- `Toolshed_Floodlight_Controller_Engineering_Record_v01.md`
-- `Toolshed_Floodlight_Controller_Illustrated_Technical_Manual_P01.docx` (planned)
+## Feedback
+
+Suggestions and contributions are welcome. Please open an issue.
